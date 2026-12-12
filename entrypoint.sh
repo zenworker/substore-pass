@@ -10,14 +10,16 @@ DATA_DIR="$SUB_STORE_DATA_BASE_PATH"
 WORK_DIR="/tmp/sub-store-backup"
 MANIFEST_KEY="${BACKUP_REMOTE%/}/manifest.json"
 
+# 上次成功发布的数据指纹。命中时不再下载/上传任何对象；容器重启后内存为空，
+# 会回落到远端 manifest 里记录的 fingerprint 做判断。
+LAST_FINGERPRINT=""
+
 mkdir -p "$DATA_DIR" "$WORK_DIR"
 
 log_error() {
     echo "$*" >&2
 }
 
-# 远端可达性单独检查。S3 权限错误、endpoint 写错时不能当成"首次部署"，
-# 否则会用空数据目录启动，看起来像数据全部丢失。
 require_remote_reachable() {
     if ! rclone lsf "$BACKUP_REMOTE" >/dev/null 2>&1; then
         log_error "对象存储不可访问: $BACKUP_REMOTE"
@@ -26,10 +28,38 @@ require_remote_reachable() {
     fi
 }
 
+# 数据指纹：把数据目录下每个文件的相对路径和内容 sha256 排序后再哈希。
+# 不含 mtime 等元数据，所以内容没变就一定得到同一个值，可以安全地跳过备份。
+# 顺带完成 JSON 可解析性校验：应用可能正在写文件，解析失败就让本次备份放弃。
+compute_fingerprint() {
+    node - "$DATA_DIR" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const base = process.argv[2];
+const entries = [];
+
+(function walk(directory) {
+    for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
+        const full = path.join(directory, item.name);
+        if (item.isDirectory()) {
+            walk(full);
+        } else if (item.isFile()) {
+            const content = fs.readFileSync(full);
+            if (item.name.endsWith('.json')) JSON.parse(content.toString('utf8'));
+            entries.push(`${path.relative(base, full)} ${crypto.createHash('sha256').update(content).digest('hex')}`);
+        }
+    }
+})(base);
+
+entries.sort();
+process.stdout.write(crypto.createHash('sha256').update(entries.join('\n')).digest('hex'));
+NODE
+}
+
 restore_latest() {
     require_remote_reachable
 
-    # manifest.json 不存在才视为首次部署
     if ! rclone lsf "$BACKUP_REMOTE" --max-depth 1 | grep -Fqx 'manifest.json'; then
         echo "未找到备份清单，按首次部署启动。"
         return
@@ -62,6 +92,8 @@ restore_latest() {
         fi
         find "$DATA_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} \;
         tar -xzf "$WORK_DIR/restore.tar.gz" -C "$DATA_DIR"
+        LAST_FINGERPRINT=$(node -e 'const m=require(process.argv[1]); const s=m.snapshots.find(x=>x.key===process.argv[2]); process.stdout.write(s?.fingerprint||"")' \
+            "$WORK_DIR/manifest.json" "$KEY")
         echo "已从快照恢复: $KEY"
         return
     done < "$WORK_DIR/candidates.txt"
@@ -70,22 +102,32 @@ restore_latest() {
     exit 1
 }
 
+# 读取远端清单里的最新指纹，供内存为空时比对；没有清单或没有该字段时输出空串
+remote_fingerprint() {
+    if rclone lsf "$BACKUP_REMOTE" --max-depth 1 | grep -Fqx 'manifest.json'; then
+        rclone copyto "$MANIFEST_KEY" "$WORK_DIR/manifest.json"
+        node -e 'const m=require(process.argv[1]); process.stdout.write(m.snapshots?.[0]?.fingerprint||"")' "$WORK_DIR/manifest.json"
+    fi
+}
+
 backup_once() {
-    local STAMP SNAP FILE KEY HASH
+    local STAMP SNAP FILE KEY HASH FINGERPRINT
+
+    FINGERPRINT=$(compute_fingerprint)
+
+    if [ -n "$LAST_FINGERPRINT" ] && [ "$FINGERPRINT" = "$LAST_FINGERPRINT" ]; then
+        echo "数据未变化，跳过本次备份。"
+        return
+    fi
+    if [ -z "$LAST_FINGERPRINT" ] && [ "$FINGERPRINT" = "$(remote_fingerprint)" ]; then
+        LAST_FINGERPRINT="$FINGERPRINT"
+        echo "数据与远端最新快照一致，跳过本次备份。"
+        return
+    fi
+
     STAMP=$(date -u +%Y%m%dT%H%M%SZ)
     SNAP="$WORK_DIR/$STAMP.tar.gz"
     KEY="snapshots/$STAMP-$$.tar.gz"
-
-    # 状态文件是多个 JSON，应用可能正在写入。打包前先确认全部可解析，
-    # 解析失败就放弃本次备份、保留上一份清单，避免把半截文件上传成新备份。
-    node - "$DATA_DIR" <<'NODE'
-const fs = require('fs');
-const path = require('path');
-const directory = process.argv[2];
-for (const name of fs.readdirSync(directory).filter(name => name.endsWith('.json'))) {
-    JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
-}
-NODE
 
     tar -czf "$SNAP" -C "$DATA_DIR" .
     HASH=$(sha256sum "$SNAP" | awk '{print $1}')
@@ -98,11 +140,11 @@ NODE
         printf '{"version":1,"snapshots":[]}\n' > "$WORK_DIR/manifest.json"
     fi
 
-    node - "$WORK_DIR/manifest.json" "$KEY" "$HASH" "$BACKUP_RETENTION" <<'NODE'
+    node - "$WORK_DIR/manifest.json" "$KEY" "$HASH" "$BACKUP_RETENTION" "$FINGERPRINT" <<'NODE'
 const fs = require('fs');
-const [file, key, sha256, retention] = process.argv.slice(2);
+const [file, key, sha256, retention, fingerprint] = process.argv.slice(2);
 const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
-const snapshots = [{ key, sha256, createdAt: new Date().toISOString() },
+const snapshots = [{ key, sha256, fingerprint, createdAt: new Date().toISOString() },
     ...manifest.snapshots.filter(item => item.key !== key)];
 fs.writeFileSync(file, JSON.stringify({
     version: 1,
@@ -124,6 +166,7 @@ NODE
                 ;;
         esac
     done
+    LAST_FINGERPRINT="$FINGERPRINT"
     echo "备份完成: $KEY"
 }
 
