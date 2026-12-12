@@ -1,0 +1,33 @@
+services:
+  substore:
+    image: ghcr.io/zenworker/substore-pass:latest
+    container_name: substore-pass
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    # .env 同时提供给容器和下方的变量插值。BACKUP_REMOTE 留空则关闭对象存储备份，
+    # 此时数据只保存在 substore-data 卷里。
+    env_file:
+      - .env
+    environment:
+      SUB_STORE_BACKEND_API_HOST: 0.0.0.0
+      SUB_STORE_BACKEND_API_PORT: "3000"
+      SUB_STORE_DATA_BASE_PATH: /data
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-3600}
+      BACKUP_RETENTION: ${BACKUP_RETENTION:-5}
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-}
+    volumes:
+      - substore-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/api/subs').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  substore-data:

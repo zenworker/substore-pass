@@ -1,0 +1,79 @@
+name: Build and publish container
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      substore_ref:
+        description: '上游 Sub-Store 的 ref（分支、tag 或 commit sha）'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-substore-pass-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_ref: ${{ steps.upstream.outputs.ref }}
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream ref
+        id: upstream
+        run: |
+          REF="${{ github.event.inputs.substore_ref || 'master' }}"
+          SHA=$(curl -fsSL "https://api.github.com/repos/sub-store-org/Sub-Store/commits/${REF}" | jq -r '.sha')
+          test -n "$SHA" && test "$SHA" != "null"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Sub-Store ${REF} -> ${SHA}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/substore-pass
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=tag
+            type=sha,prefix=
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            SUBSTORE_REF=${{ steps.upstream.outputs.sha }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: |
+            ${{ steps.metadata.outputs.labels }}
+            org.opencontainers.image.revision=${{ steps.upstream.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/sub-store-org/Sub-Store
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
