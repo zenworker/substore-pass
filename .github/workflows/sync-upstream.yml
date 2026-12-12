@@ -2,8 +2,10 @@ name: Sync upstream Sub-Store
 
 on:
   schedule:
-    # 每 6 小时检查一次上游 master；GitHub 的定时任务在负载高时可能延迟
-    - cron: '0 */6 * * *'
+    # 每月 1 日和 16 日检查上游 master，即约半月一次（UTC 03:00，北京时间 11:00）。
+    # 不用 */15 是因为 day-of-month 的 */15 会落到 1、16、31，月份长度不一致。
+    # 想立刻跟进上游时手动触发本工作流即可。
+    - cron: '0 3 1,16 * * *'
   workflow_dispatch:
     inputs:
       force:
