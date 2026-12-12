@@ -26,7 +26,7 @@ jobs:
       - name: Resolve upstream commit
         id: upstream
         run: |
-          SHA=$(curl -fsSL "https://api.github.com/repos/sub-store-org/Sub-Store/commits/master" | jq -r '.sha')
+          SHA=$(curl -fsSL --retry 3 --retry-all-errors "https://api.github.com/repos/sub-store-org/Sub-Store/commits/master" | jq -r '.sha')
           test -n "$SHA" && test "$SHA" != "null"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "上游 master: $SHA"
@@ -40,16 +40,16 @@ jobs:
           PACKAGE: ${{ github.repository_owner }}/substore-pass
         run: |
           set -eu
-          TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:${PACKAGE}:pull&service=ghcr.io" | jq -r '.token // empty')
+          TOKEN=$(curl -fsSL --retry 3 --retry-all-errors "https://ghcr.io/token?scope=repository:${PACKAGE}:pull&service=ghcr.io" | jq -r '.token // empty')
           test -n "$TOKEN"
           ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json"
-          MANIFEST=$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/${PACKAGE}/manifests/latest")
+          MANIFEST=$(curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/${PACKAGE}/manifests/latest")
           if [ "$(echo "$MANIFEST" | jq -r 'has("manifests")')" = "true" ]; then
             DIGEST=$(echo "$MANIFEST" | jq -r '[.manifests[] | select(.platform.architecture=="amd64")][0].digest')
-            MANIFEST=$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/${PACKAGE}/manifests/${DIGEST}")
+            MANIFEST=$(curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/${PACKAGE}/manifests/${DIGEST}")
           fi
           CONFIG=$(echo "$MANIFEST" | jq -r '.config.digest')
-          REVISION=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "https://ghcr.io/v2/${PACKAGE}/blobs/${CONFIG}" \
+          REVISION=$(curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $TOKEN" "https://ghcr.io/v2/${PACKAGE}/blobs/${CONFIG}" \
             | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')
           echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
           echo "已发布镜像的上游 commit: ${REVISION:-（读取失败）}"

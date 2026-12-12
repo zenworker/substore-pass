@@ -16,29 +16,48 @@ ARG PNPM_VERSION=11.0.9
 
 RUN apk add --no-cache curl tar unzip && npm install -g pnpm@${PNPM_VERSION}
 
-WORKDIR /src/backend-src
-# codeload 地址同时支持分支与 tag，避免区分 refs/heads 与 refs/tags
-RUN curl -fsSL "https://codeload.github.com/sub-store-org/Sub-Store/tar.gz/${SUBSTORE_REF}" \
-        | tar -xz --strip-components=1
+WORKDIR /src
+# codeload 对来自 CI IP 的未认证请求会间歇性返回 403/404，必须重试；
+# 失败后回退到 api.github.com 的 tarball 端点。
+RUN set -eu; \
+    for attempt in 1 2 3 4 5; do \
+        for url in \
+            "https://codeload.github.com/sub-store-org/Sub-Store/tar.gz/${SUBSTORE_REF}" \
+            "https://api.github.com/repos/sub-store-org/Sub-Store/tarball/${SUBSTORE_REF}"; do \
+            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 -o /tmp/upstream.tar.gz "$url" \
+                && tar -xzf /tmp/upstream.tar.gz -C /src --strip-components=1; then \
+                echo "downloaded $url (attempt ${attempt})"; \
+                break 2; \
+            fi; \
+            echo "download failed (attempt ${attempt}): $url"; \
+        done; \
+        sleep 10; \
+    done; \
+    test -f /src/.node-version
 
 # bundle-esbuild.js 会读取仓库根目录的 .node-version 写入 runtime-manifest.json
-RUN test -f .node-version && test -f backend/pnpm-lock.yaml
-
-WORKDIR /src/backend-src/backend
+WORKDIR /src/backend
 RUN pnpm install --frozen-lockfile \
     && pnpm bundle:esbuild \
     && test -s dist/sub-store.bundle.js
 
 # 前端产物解压后是 dist/ 目录，同级放置 index.html 与静态资源
 WORKDIR /src/frontend
-RUN if [ "$FRONTEND_VERSION" = "latest" ]; then \
+RUN set -eu; \
+    if [ "$FRONTEND_VERSION" = "latest" ]; then \
         URL="https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip"; \
     else \
         URL="https://github.com/sub-store-org/Sub-Store-Front-End/releases/download/${FRONTEND_VERSION}/dist.zip"; \
-    fi \
-    && curl -fsSL "$URL" -o /tmp/frontend.zip \
-    && unzip -q /tmp/frontend.zip -d /src/frontend \
-    && test -f /src/frontend/dist/index.html
+    fi; \
+    for attempt in 1 2 3 4 5; do \
+        if curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 "$URL" -o /tmp/frontend.zip \
+            && unzip -q /tmp/frontend.zip -d /src/frontend; then \
+            break; \
+        fi; \
+        echo "frontend download failed (attempt ${attempt})"; \
+        sleep 10; \
+    done; \
+    test -f /src/frontend/dist/index.html
 
 # 运行阶段：只需要 bundle、前端静态文件与备份工具
 FROM node:24-alpine
@@ -47,7 +66,7 @@ FROM node:24-alpine
 RUN apk add --no-cache rclone tar gzip coreutils
 
 WORKDIR /app
-COPY --from=build /src/backend-src/backend/dist/sub-store.bundle.js ./sub-store.bundle.js
+COPY --from=build /src/backend/dist/sub-store.bundle.js ./sub-store.bundle.js
 COPY --from=build /src/frontend/dist ./frontend
 COPY entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh && mkdir -p /data && chown -R node:node /app /data
