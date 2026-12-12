@@ -1,19 +1,22 @@
 # syntax=docker/dockerfile:1
 
-# 本仓库只维护部署相关文件，镜像构建时从上游拉取源码。
-# 升级 Sub-Store 时改 SUBSTORE_REF：可以是分支名（master）、tag（v2.44.16）或完整 commit sha。
+# 本仓库只维护部署相关文件，镜像构建时拉取上游源码与前端产物。
+# 升级 Sub-Store 时改 SUBSTORE_REF：分支名（master）、tag（v2.44.16）或完整 commit sha。
 ARG SUBSTORE_REF=master
+# 前端在同组织另一个仓库单独发布（dist.zip），版本与后端各自独立
+ARG FRONTEND_VERSION=latest
 
-# 构建阶段：拉上游源码并打出单文件后端产物。
+# 构建阶段：拉上游后端源码并打出单文件产物。
 # dist/sub-store.bundle.js 把 cron、express 等动态加载的模块也内联进去，
 # 构建生成的 runtime-manifest.json 中 npm 字段为空，所以运行阶段不需要 node_modules。
 FROM node:24-alpine AS build
 ARG SUBSTORE_REF
+ARG FRONTEND_VERSION
 ARG PNPM_VERSION=11.0.9
 
-RUN apk add --no-cache curl tar && npm install -g pnpm@${PNPM_VERSION}
-WORKDIR /src
+RUN apk add --no-cache curl tar unzip && npm install -g pnpm@${PNPM_VERSION}
 
+WORKDIR /src/backend-src
 # codeload 地址同时支持分支与 tag，避免区分 refs/heads 与 refs/tags
 RUN curl -fsSL "https://codeload.github.com/sub-store-org/Sub-Store/tar.gz/${SUBSTORE_REF}" \
         | tar -xz --strip-components=1
@@ -21,25 +24,43 @@ RUN curl -fsSL "https://codeload.github.com/sub-store-org/Sub-Store/tar.gz/${SUB
 # bundle-esbuild.js 会读取仓库根目录的 .node-version 写入 runtime-manifest.json
 RUN test -f .node-version && test -f backend/pnpm-lock.yaml
 
-WORKDIR /src/backend
+WORKDIR /src/backend-src/backend
 RUN pnpm install --frozen-lockfile \
     && pnpm bundle:esbuild \
     && test -s dist/sub-store.bundle.js
 
-# 运行阶段：只需要 bundle 与备份工具，node_modules 留在构建层
+# 前端产物解压后是 dist/ 目录，同级放置 index.html 与静态资源
+WORKDIR /src/frontend
+RUN if [ "$FRONTEND_VERSION" = "latest" ]; then \
+        URL="https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip"; \
+    else \
+        URL="https://github.com/sub-store-org/Sub-Store-Front-End/releases/download/${FRONTEND_VERSION}/dist.zip"; \
+    fi \
+    && curl -fsSL "$URL" -o /tmp/frontend.zip \
+    && unzip -q /tmp/frontend.zip -d /src/frontend \
+    && test -f /src/frontend/dist/index.html
+
+# 运行阶段：只需要 bundle、前端静态文件与备份工具
 FROM node:24-alpine
 
 # rclone 负责对象存储读写，tar/gzip 负责快照打包，coreutils 提供 sha256sum -c
 RUN apk add --no-cache rclone tar gzip coreutils
 
 WORKDIR /app
-COPY --from=build /src/backend/dist/sub-store.bundle.js ./sub-store.bundle.js
+COPY --from=build /src/backend-src/backend/dist/sub-store.bundle.js ./sub-store.bundle.js
+COPY --from=build /src/frontend/dist ./frontend
 COPY entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh && mkdir -p /data && chown -R node:node /app /data
 
+# 默认同源部署：MERGE 模式下 3000 端口同时提供前端静态文件、/api 与 /share。
+# 前端与后端同源后浏览器不再需要 CORS，SUB_STORE_CORS_ALLOWED_ORIGINS 只影响
+# 其他地方托管的第三方前端跨域访问后端。
 ENV SUB_STORE_BACKEND_API_HOST=0.0.0.0 \
     SUB_STORE_BACKEND_API_PORT=3000 \
     SUB_STORE_DATA_BASE_PATH=/data \
+    SUB_STORE_FRONTEND_PATH=/app/frontend \
+    SUB_STORE_FRONTEND_BACKEND_PATH=/ \
+    SUB_STORE_BACKEND_MERGE=1 \
     BACKUP_INTERVAL_SECONDS=3600 \
     BACKUP_RETENTION=5
 

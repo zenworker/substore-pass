@@ -12,6 +12,10 @@ on:
         description: '上游 Sub-Store 的 ref（分支、tag 或 commit sha）'
         required: false
         default: 'master'
+      frontend_version:
+        description: 'Sub-Store-Front-End 的 release tag，留空取最新'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -27,6 +31,7 @@ jobs:
     outputs:
       upstream_ref: ${{ steps.upstream.outputs.ref }}
       upstream_sha: ${{ steps.upstream.outputs.sha }}
+      frontend_version: ${{ steps.upstream.outputs.frontend }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -40,6 +45,15 @@ jobs:
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "Sub-Store ${REF} -> ${SHA}"
+
+          # 前端产物版本跟随后端发布节奏之外的独立 release，钉到具体 tag 保证可复现
+          FRONTEND="${{ github.event.inputs.frontend_version }}"
+          if [ -z "$FRONTEND" ]; then
+            FRONTEND=$(curl -fsSL "https://api.github.com/repos/sub-store-org/Sub-Store-Front-End/releases/latest" | jq -r '.tag_name')
+          fi
+          test -n "$FRONTEND" && test "$FRONTEND" != "null"
+          echo "frontend=$FRONTEND" >> "$GITHUB_OUTPUT"
+          echo "Frontend ${FRONTEND}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -70,10 +84,12 @@ jobs:
           push: true
           build-args: |
             SUBSTORE_REF=${{ steps.upstream.outputs.sha }}
+            FRONTEND_VERSION=${{ steps.upstream.outputs.frontend }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: |
             ${{ steps.metadata.outputs.labels }}
             org.opencontainers.image.revision=${{ steps.upstream.outputs.sha }}
             org.opencontainers.image.source=https://github.com/sub-store-org/Sub-Store
+            io.substore.frontend.version=${{ steps.upstream.outputs.frontend }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
