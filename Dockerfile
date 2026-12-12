@@ -53,14 +53,16 @@ COPY entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh && mkdir -p /data && chown -R node:node /app /data
 
 # 默认同源部署：MERGE 模式下 3000 端口同时提供前端静态文件、/api 与 /share。
-# 前端与后端同源后浏览器不再需要 CORS，SUB_STORE_CORS_ALLOWED_ORIGINS 只影响
-# 其他地方托管的第三方前端跨域访问后端。
+# 注意：后端对每个带 Origin 头的请求都做 CORS 白名单校验，同源请求（PATCH/PUT 等
+# 非简单方法会带 Origin）也会被校验，不在列表里就返回 403 "CORS origin not allowed"。
+# 因此镜像默认把 CORS 关掉（*），白名单只在你自己加了区间控制时才需要配。
 ENV SUB_STORE_BACKEND_API_HOST=0.0.0.0 \
     SUB_STORE_BACKEND_API_PORT=3000 \
     SUB_STORE_DATA_BASE_PATH=/data \
     SUB_STORE_FRONTEND_PATH=/app/frontend \
     SUB_STORE_FRONTEND_BACKEND_PATH=/ \
     SUB_STORE_BACKEND_MERGE=1 \
+    SUB_STORE_CORS_ALLOWED_ORIGINS='*' \
     BACKUP_INTERVAL_SECONDS=3600 \
     BACKUP_RETENTION=5
 
